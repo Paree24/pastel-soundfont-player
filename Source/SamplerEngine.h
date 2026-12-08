@@ -307,7 +307,8 @@ private:
     std::vector<juce::AudioBuffer<float>> sampleBuffers;
     std::vector<juce::String> samplePaths; // parallel to sampleBuffers (test introspection)
     static constexpr int maxVoices = 64;
-    Voice voices[maxVoices];
+    static constexpr int kSpareVoices = 8; // a stolen voice fades out in one of these (never allocated to new notes)
+    Voice voices[maxVoices + kSpareVoices];
     juce::uint32 voiceCounter = 0;
     float envA = 0.001f, envD = 4.0f, envS = 1.0f, envR = 0.01f;
     bool adsrOn = false; // UI ADSR engaged (default off: soundfont as authored)

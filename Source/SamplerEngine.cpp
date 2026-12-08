@@ -529,7 +529,12 @@ void SamplerEngine::setLoadMonitor(std::atomic<bool>* cancel, std::atomic<float>
 
 void SamplerEngine::swapWith(SamplerEngine& other)
 {
+    // sized before taking the lock: the audio thread waits on it, so nothing
+    // in the locked part may allocate or sort
+    other.seqGate.assign(other.regions.size(), 1);
+    {
     juce::ScopedLock sl(lock);
+    seqGate.swap(other.seqGate);
     std::swap(loaded, other.loaded);
     std::swap(loadedSf2, other.loadedSf2);
     std::swap(currentFile, other.currentFile);
@@ -537,7 +542,7 @@ void SamplerEngine::swapWith(SamplerEngine& other)
     regions.swap(other.regions);
     sampleBuffers.swap(other.sampleBuffers);
     samplePaths.swap(other.samplePaths);
-    for (int i = 0; i < maxVoices; ++i) std::swap(voices[i], other.voices[i]);
+    for (int i = 0; i < maxVoices + kSpareVoices; ++i) std::swap(voices[i], other.voices[i]);
     std::swap(voiceCounter, other.voiceCounter);
     sf2MasterEg.reset(); other.sf2MasterEg.reset();
     sf2EgGate = false; other.sf2EgGate = false;
@@ -567,7 +572,8 @@ void SamplerEngine::swapWith(SamplerEngine& other)
     sf2Tune = sf2TuneTarget = 0.0;
     if (soundfont != nullptr && bendBipolar != 0.0f)
         tsf_channel_set_pitchwheel(soundfont, 0, juce::jlimit(0, 16383, (int) std::lround(8192.0f + bendBipolar * 8192.0f)));
-    seqGate.assign(regions.size(), 1);
+    }
+    // the UI snapshot (sorted ranges, strings) is built outside the audio lock
     publishUiState();
 }
 
@@ -1543,21 +1549,38 @@ bool SamplerEngine::startVoice(int regionIdx, int midiNote, float vel, bool from
 
     // steal: free slots first, then oldest releasing voice (sfizz order),
     // then quietest active as a last resort instead of dropping the note
+    // (only the first maxVoices slots take new notes; the spares are fade-out room)
     Voice* vp = nullptr;
-    for (auto& v : voices) if (!v.active) { vp = &v; break; }
+    for (int k = 0; k < maxVoices && vp == nullptr; ++k) if (!voices[k].active) vp = &voices[k];
     if (vp == nullptr)
     {
-        for (auto& v : voices)
-            if (v.env.isReleasing() && (vp == nullptr || v.startedAt < vp->startedAt))
-                vp = &v;
+        for (int k = 0; k < maxVoices; ++k)
+            if (voices[k].env.isReleasing() && (vp == nullptr || voices[k].startedAt < vp->startedAt))
+                vp = &voices[k];
     }
     if (vp == nullptr)
     {
         vp = &voices[0];
-        for (auto& v : voices)
+        for (int k = 0; k < maxVoices; ++k)
+        {
+            auto& v = voices[k];
             if (v.env.ampLevel() < vp->env.ampLevel()
                 || (v.env.ampLevel() == vp->env.ampLevel() && v.startedAt < vp->startedAt))
                 vp = &v;
+        }
+    }
+    if (vp->active)
+    {
+        // the stolen voice fades out (~6 ms) in a spare slot instead of being
+        // restarted mid-waveform (a click); all spares busy: hard steal
+        for (int k = maxVoices; k < maxVoices + kSpareVoices; ++k)
+            if (!voices[k].active)
+            {
+                voices[k] = *vp;
+                voices[k].note = -1; // note-offs / mono logic no longer see it
+                voices[k].env.choke();
+                break;
+            }
         vp->env.noteOff();
     }
     double tuneF = std::pow(2.0, r.tuneCents / 1200.0);
@@ -1753,8 +1776,9 @@ struct SincWarmup { SincWarmup() { sincTable(); } } sincWarmup; // never built o
 
 void SamplerEngine::renderAdding(float* destL, float* destR, int numSamples)
 {
-    juce::ScopedLock sl(lock);
-    if (!loaded) return;
+    // never wait for the loader: if it holds the lock (a swap), this block is silent
+    const juce::ScopedTryLock sl(lock);
+    if (!sl.isLocked() || !loaded) return;
     if (loadedSf2 && soundfont != nullptr)
     {
         renderSf2(destL, destR, numSamples);
