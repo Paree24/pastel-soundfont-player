@@ -47,7 +47,7 @@ jobs:
         # arm64+x86_64 build doubles macOS compile time past 20 min.
 
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel 4
 
       - name: Test
         run: build/PastelHarness_artefacts/Release/PastelHarness${{ matrix.exe }}
@@ -58,7 +58,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y xvfb
-          cmake --build build --config Release --target HostCheck --parallel
+          cmake --build build --config Release --target HostCheck --parallel 4
           xvfb-run -a ./build/HostCheck "build/PastelPlayer_artefacts/Release/VST3/Pastel Soundfont Player.vst3"
 
       - name: Package
